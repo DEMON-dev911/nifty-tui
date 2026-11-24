@@ -1,0 +1,193 @@
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SideData {
+    pub oi: i64,
+    pub chng_in_oi: i64,
+    pub volume: i64,
+    pub iv: f64,
+    pub ltp: f64,
+    pub chng: f64,
+    pub bid_qty: i64,
+    pub bid: f64,
+    pub ask: f64,
+    pub ask_qty: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashDir {
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RowFlash {
+    pub ce_oi: Option<(FlashDir, u8)>,
+    pub ce_chng_oi: Option<(FlashDir, u8)>,
+    pub ce_vol: Option<(FlashDir, u8)>,
+    pub pe_oi: Option<(FlashDir, u8)>,
+    pub pe_chng_oi: Option<(FlashDir, u8)>,
+    pub pe_vol: Option<(FlashDir, u8)>,
+}
+
+impl RowFlash {
+    pub fn decay(&mut self) {
+        let step = |slot: &mut Option<(FlashDir, u8)>| {
+            if let Some((dir, n)) = slot {
+                if *n <= 1 {
+                    *slot = None;
+                } else {
+                    *slot = Some((*dir, *n - 1));
+                }
+            }
+        };
+        step(&mut self.ce_oi);
+        step(&mut self.ce_chng_oi);
+        step(&mut self.ce_vol);
+        step(&mut self.pe_oi);
+        step(&mut self.pe_chng_oi);
+        step(&mut self.pe_vol);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StrikeRow {
+    pub strike: f64,
+    pub ce: SideData,
+    pub pe: SideData,
+    pub flash: RowFlash,
+}
+
+impl StrikeRow {
+    pub fn apply_update(&mut self, new_ce: SideData, new_pe: SideData, flash_ticks: u8) {
+        let mark = |old: i64, new: i64| -> Option<(FlashDir, u8)> {
+            if new > old {
+                Some((FlashDir::Up, flash_ticks))
+            } else if new < old {
+                Some((FlashDir::Down, flash_ticks))
+            } else {
+                None
+            }
+        };
+
+        if let Some(f) = mark(self.ce.oi, new_ce.oi) {
+            self.flash.ce_oi = Some(f);
+        }
+        if let Some(f) = mark(self.ce.chng_in_oi, new_ce.chng_in_oi) {
+            self.flash.ce_chng_oi = Some(f);
+        }
+        if let Some(f) = mark(self.ce.volume, new_ce.volume) {
+            self.flash.ce_vol = Some(f);
+        }
+        if let Some(f) = mark(self.pe.oi, new_pe.oi) {
+            self.flash.pe_oi = Some(f);
+        }
+        if let Some(f) = mark(self.pe.chng_in_oi, new_pe.chng_in_oi) {
+            self.flash.pe_chng_oi = Some(f);
+        }
+        if let Some(f) = mark(self.pe.volume, new_pe.volume) {
+            self.flash.pe_vol = Some(f);
+        }
+
+        self.ce = new_ce;
+        self.pe = new_pe;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChainTotals {
+    pub ce_oi: i64,
+    pub ce_chng_oi: i64,
+    pub ce_vol: i64,
+    pub pe_oi: i64,
+    pub pe_chng_oi: i64,
+    pub pe_vol: i64,
+    pub pcr: f64,
+    pub net_oi: i64,      // pe_oi - ce_oi
+    pub max_pain: f64,
+}
+
+impl ChainTotals {
+    pub fn compute(rows: &[StrikeRow]) -> Self {
+        let mut t = Self::default();
+        for r in rows {
+            t.ce_oi += r.ce.oi;
+            t.ce_chng_oi += r.ce.chng_in_oi;
+            t.ce_vol += r.ce.volume;
+            t.pe_oi += r.pe.oi;
+            t.pe_chng_oi += r.pe.chng_in_oi;
+            t.pe_vol += r.pe.volume;
+        }
+        if t.ce_oi > 0 {
+            t.pcr = t.pe_oi as f64 / t.ce_oi as f64;
+        }
+        t.net_oi = t.pe_oi - t.ce_oi;
+        t.max_pain = Self::compute_max_pain(rows);
+        t
+    }
+
+    fn compute_max_pain(rows: &[StrikeRow]) -> f64 {
+        if rows.is_empty() {
+            return 0.0;
+        }
+        let mut min_loss = f64::MAX;
+        let mut best_strike = rows[0].strike;
+
+        for target in rows {
+            let s = target.strike;
+            let mut total_loss = 0.0;
+            for r in rows {
+                if s > r.strike {
+                    total_loss += (s - r.strike) * (r.ce.oi as f64);
+                }
+                if s < r.strike {
+                    total_loss += (r.strike - s) * (r.pe.oi as f64);
+                }
+            }
+            if total_loss < min_loss {
+                min_loss = total_loss;
+                best_strike = s;
+            }
+        }
+        best_strike
+    }
+}
+
+pub fn format_indian(n: i64) -> String {
+    let neg = n < 0;
+    let s = n.abs().to_string();
+    if s.len() <= 3 {
+        return if neg { format!("-{s}") } else { s };
+    }
+    let (head, tail) = s.split_at(s.len() - 3);
+    let mut parts = Vec::new();
+    let mut i = head.len();
+    while i > 0 {
+        let start = i.saturating_sub(2);
+        parts.push(&head[start..i]);
+        i = start;
+    }
+    parts.reverse();
+    let formatted = format!("{},{}", parts.join(","), tail);
+    if neg {
+        format!("-{formatted}")
+    } else {
+        formatted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_indian() {
+        assert_eq!(format_indian(0), "0");
+        assert_eq!(format_indian(50), "50");
+        assert_eq!(format_indian(999), "999");
+        assert_eq!(format_indian(1000), "1,000");
+        assert_eq!(format_indian(12345), "12,345");
+        assert_eq!(format_indian(123456), "1,23,456");
+        assert_eq!(format_indian(1234567), "12,34,567");
+        assert_eq!(format_indian(10080589), "1,00,80,589");
+        assert_eq!(format_indian(-124735), "-1,24,735");
+    }
+}

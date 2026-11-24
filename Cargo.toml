@@ -1,0 +1,21 @@
+[package]
+name = "nifty-tui"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "nifty_tui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nifty-tui"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json", "cookies", "gzip", "brotli"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
