@@ -2,10 +2,18 @@ use crate::model::{RowFlash, SideData, StrikeRow};
 use anyhow::{anyhow, Result};
 use reqwest::{header, Client};
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub const NSE_COOKIE_JAR: &str = "/tmp/nifty_tui_cookies.txt";
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub struct NseClient {
     client: Client,
+    user_cookie: Option<String>,
 }
 
 impl NseClient {
@@ -18,9 +26,7 @@ impl NseClient {
         let mut headers = header::HeaderMap::new();
         headers.insert(
             header::USER_AGENT,
-            header::HeaderValue::from_static(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            ),
+            header::HeaderValue::from_static(USER_AGENT),
         );
         headers.insert(
             header::ACCEPT,
@@ -32,7 +38,7 @@ impl NseClient {
         );
         headers.insert(
             header::REFERER,
-            header::HeaderValue::from_static("https://www.nseindia.com/option-chain"),
+            header::HeaderValue::from_static("https://www.nseindia.in/option-chain"),
         );
         headers.insert(
             header::HeaderName::from_static("sec-ch-ua"),
@@ -63,7 +69,7 @@ impl NseClient {
             header::HeaderValue::from_static("keep-alive"),
         );
 
-        if let Some(cookie_str) = cookie {
+        if let Some(ref cookie_str) = cookie {
             let trimmed = cookie_str.trim();
             if !trimmed.is_empty() {
                 if let Ok(val) = header::HeaderValue::from_str(trimmed) {
@@ -75,45 +81,225 @@ impl NseClient {
         let client = Client::builder()
             .cookie_store(true)
             .default_headers(headers)
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(10))
             .build()?;
 
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            user_cookie: cookie,
+        })
     }
 
     pub async fn init_session(&self) -> Result<()> {
-        let _ = self.client.get("https://www.nseindia.com").send().await;
+        // Try reqwest first
+        let _ = self.client.get("https://www.nseindia.in").send().await;
         let _ = self
             .client
-            .get("https://www.nseindia.com/option-chain")
+            .get("https://www.nseindia.in/option-chain")
             .send()
-            .await?;
+            .await;
+
+        // If curl is available, also warm up the temporary cookie jar
+        let _ = Self::warmup_curl_jar();
         Ok(())
     }
 
-    pub async fn fetch_nifty(&self) -> Result<(f64, String, Vec<StrikeRow>)> {
-        let url = "https://www.nseindia.com/api/option-chain-indices?symbol=NIFTY";
-        let resp = self.client.get(url).send().await?;
-        let status = resp.status().as_u16();
+    fn warmup_curl_jar() -> Result<()> {
+        let _ = Command::new("curl")
+            .args([
+                "-s",
+                "--compressed",
+                "-c",
+                NSE_COOKIE_JAR,
+                "-b",
+                NSE_COOKIE_JAR,
+                "-A",
+                USER_AGENT,
+                "-H",
+                "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "-H",
+                "Accept-Language: en-US,en;q=0.9",
+                "https://www.nseindia.in/option-chain",
+                "-o",
+                "/dev/null",
+            ])
+            .status();
+        Ok(())
+    }
 
-        if status == 401 || status == 403 {
-            self.init_session().await?;
-            let retry_resp = self.client.get(url).send().await?;
-            let text = retry_resp.text().await?;
-            if text.trim_start().starts_with('<') {
-                return Err(anyhow!("NSE HTML challenge (pass --cookie from browser or use --file)"));
+    fn fetch_with_curl(url: &str, user_cookie: Option<&str>) -> Result<String> {
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-s",
+            "--compressed",
+            "--max-time",
+            "12",
+            "-c",
+            NSE_COOKIE_JAR,
+            "-b",
+            NSE_COOKIE_JAR,
+            "-A",
+            USER_AGENT,
+            "-H",
+            "Accept: application/json, text/plain, */*",
+            "-H",
+            "Accept-Language: en-US,en;q=0.9",
+            "-H",
+            "Referer: https://www.nseindia.in/option-chain",
+            "-H",
+            "sec-ch-ua: \"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+            "-H",
+            "sec-ch-ua-mobile: ?0",
+            "-H",
+            "sec-ch-ua-platform: \"macOS\"",
+            "-H",
+            "sec-fetch-site: same-origin",
+            "-H",
+            "sec-fetch-mode: cors",
+            "-H",
+            "sec-fetch-dest: empty",
+        ]);
+
+        if let Some(c) = user_cookie {
+            if !c.trim().is_empty() {
+                cmd.args(["-H", &format!("Cookie: {c}")]);
             }
-            let json: Value = serde_json::from_str(&text)
-                .map_err(|_| anyhow!("NSE HTML challenge (pass --cookie from browser or use --file)"))?;
-            return parse_nse_json(&json);
         }
 
-        let text = resp.text().await?;
-        if text.trim_start().starts_with('<') {
-            return Err(anyhow!("NSE HTML challenge (pass --cookie from browser or use --file)"));
+        cmd.arg(url);
+
+        let output = cmd
+            .output()
+            .map_err(|e| anyhow!("Failed to execute curl: {e}"))?;
+
+        if !output.status.success() {
+            return Err(anyhow!(
+                "curl failed with exit code: {:?}",
+                output.status.code()
+            ));
         }
-        let json: Value = serde_json::from_str(&text)
-            .map_err(|_| anyhow!("NSE HTML challenge (pass --cookie from browser or use --file)"))?;
+
+        let body = String::from_utf8(output.stdout)
+            .map_err(|e| anyhow!("curl response was not UTF-8: {e}"))?;
+
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Empty response from NSE"));
+        }
+
+        if trimmed.starts_with('<') {
+            return Err(anyhow!("NSE HTML challenge / bot block received"));
+        }
+
+        Ok(body)
+    }
+
+    pub async fn fetch_nifty(&self) -> Result<(f64, String, Vec<StrikeRow>)> {
+        // Step 1: try fetching contract-info via reqwest or curl to read nearest expiry
+        let contract_url = "https://www.nseindia.in/api/option-chain-contract-info?symbol=NIFTY";
+        let mut expiry_opt: Option<String> = None;
+
+        let req_resp = self.client.get(contract_url).send().await;
+        let mut need_curl = false;
+
+        match req_resp {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                if status == 200 {
+                    if let Ok(text) = r.text().await {
+                        let trimmed = text.trim();
+                        if !trimmed.starts_with('<') {
+                            if let Ok(cjson) = serde_json::from_str::<Value>(trimmed) {
+                                if let Some(exp) = cjson["expiryDates"][0].as_str() {
+                                    expiry_opt = Some(exp.to_string());
+                                }
+                            }
+                        } else {
+                            need_curl = true;
+                        }
+                    }
+                } else if status == 401 || status == 403 || status == 429 {
+                    need_curl = true;
+                }
+            }
+            Err(_) => {
+                need_curl = true;
+            }
+        }
+
+        // Curl fallback for contract-info if reqwest was blocked
+        if need_curl || expiry_opt.is_none() {
+            let _ = Self::warmup_curl_jar();
+            if let Ok(curl_text) = Self::fetch_with_curl(contract_url, self.user_cookie.as_deref()) {
+                if let Ok(cjson) = serde_json::from_str::<Value>(&curl_text) {
+                    if let Some(exp) = cjson["expiryDates"][0].as_str() {
+                        expiry_opt = Some(exp.to_string());
+                    }
+                }
+            }
+        }
+
+        // Step 2: If expiry found, fetch option-chain-v3
+        if let Some(ref expiry) = expiry_opt {
+            let exp_encoded = expiry.replace(' ', "%20");
+            let v3_url = format!(
+                "https://www.nseindia.in/api/option-chain-v3?type=Indices&symbol=NIFTY&expiry={exp_encoded}"
+            );
+
+            // Attempt via reqwest first unless already flagged
+            if !need_curl {
+                if let Ok(v3_resp) = self.client.get(&v3_url).send().await {
+                    let status = v3_resp.status().as_u16();
+                    if status == 200 {
+                        if let Ok(text) = v3_resp.text().await {
+                            let trimmed = text.trim();
+                            if !trimmed.starts_with('<') {
+                                if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+                                    if let Ok(res) = parse_nse_json(&json) {
+                                        return Ok(res);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback to curl for v3 option chain
+            if let Ok(v3_curl_text) = Self::fetch_with_curl(&v3_url, self.user_cookie.as_deref()) {
+                if let Ok(json) = serde_json::from_str::<Value>(&v3_curl_text) {
+                    if let Ok(res) = parse_nse_json(&json) {
+                        return Ok(res);
+                    }
+                }
+            }
+        }
+
+        // Step 3: Fallback to option-chain-indices (legacy endpoint)
+        let fallback_url = "https://www.nseindia.in/api/option-chain-indices?symbol=NIFTY";
+
+        if !need_curl {
+            if let Ok(resp) = self.client.get(fallback_url).send().await {
+                let status = resp.status().as_u16();
+                if status == 200 {
+                    if let Ok(text) = resp.text().await {
+                        let trimmed = text.trim();
+                        if !trimmed.starts_with('<') {
+                            if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
+                                if let Ok(res) = parse_nse_json(&json) {
+                                    return Ok(res);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Curl fallback for legacy endpoint
+        let fallback_curl_text = Self::fetch_with_curl(fallback_url, self.user_cookie.as_deref())?;
+        let json: Value = serde_json::from_str(&fallback_curl_text)
+            .map_err(|_| anyhow!("NSE HTML bot challenge received"))?;
         parse_nse_json(&json)
     }
 }
@@ -130,44 +316,150 @@ fn parse_side(v: Option<&Value>) -> SideData {
     let Some(obj) = v else {
         return SideData::default();
     };
+
+    let oi = obj["openInterest"]
+        .as_f64()
+        .or_else(|| obj["openInterest"].as_i64().map(|x| x as f64))
+        .unwrap_or(0.0) as i64;
+    let chng_in_oi = obj["changeinOpenInterest"]
+        .as_f64()
+        .or_else(|| obj["changeinOpenInterest"].as_i64().map(|x| x as f64))
+        .unwrap_or(0.0) as i64;
+    let volume = obj["totalTradedVolume"]
+        .as_f64()
+        .or_else(|| obj["totalTradedVolume"].as_i64().map(|x| x as f64))
+        .unwrap_or(0.0) as i64;
+    let iv = obj["impliedVolatility"]
+        .as_f64()
+        .or_else(|| obj["impliedVolatility"].as_i64().map(|x| x as f64))
+        .unwrap_or(0.0);
+    let ltp = obj["lastPrice"]
+        .as_f64()
+        .or_else(|| obj["lastPrice"].as_i64().map(|x| x as f64))
+        .unwrap_or(0.0);
+    let chng = obj["change"]
+        .as_f64()
+        .or_else(|| obj["change"].as_i64().map(|x| x as f64))
+        .unwrap_or(0.0);
+    let bid_qty = obj["bidQty"]
+        .as_i64()
+        .or_else(|| obj["bidQty"].as_f64().map(|x| x as i64))
+        .or_else(|| obj["buyQuantity1"].as_i64())
+        .or_else(|| obj["buyQuantity1"].as_f64().map(|x| x as i64))
+        .unwrap_or(0);
+    let bid = obj["bidprice"]
+        .as_f64()
+        .or_else(|| obj["bidPrice"].as_f64())
+        .or_else(|| obj["buyPrice1"].as_f64())
+        .unwrap_or(0.0);
+    let ask = obj["askPrice"]
+        .as_f64()
+        .or_else(|| obj["askprice"].as_f64())
+        .or_else(|| obj["sellPrice1"].as_f64())
+        .unwrap_or(0.0);
+    let ask_qty = obj["askQty"]
+        .as_i64()
+        .or_else(|| obj["askQty"].as_f64().map(|x| x as i64))
+        .or_else(|| obj["sellQuantity1"].as_i64())
+        .or_else(|| obj["sellQuantity1"].as_f64().map(|x| x as i64))
+        .unwrap_or(0);
+
     SideData {
-        oi: obj["openInterest"].as_f64().unwrap_or(0.0) as i64,
-        chng_in_oi: obj["changeinOpenInterest"].as_f64().unwrap_or(0.0) as i64,
-        volume: obj["totalTradedVolume"].as_f64().unwrap_or(0.0) as i64,
-        iv: obj["impliedVolatility"].as_f64().unwrap_or(0.0),
-        ltp: obj["lastPrice"].as_f64().unwrap_or(0.0),
-        chng: obj["change"].as_f64().unwrap_or(0.0),
-        bid_qty: obj["bidQty"].as_f64().unwrap_or(0.0) as i64,
-        bid: obj["bidprice"].as_f64().unwrap_or(0.0),
-        ask: obj["askPrice"].as_f64().unwrap_or(0.0),
-        ask_qty: obj["askQty"].as_f64().unwrap_or(0.0) as i64,
+        oi,
+        chng_in_oi,
+        volume,
+        iv,
+        ltp,
+        chng,
+        bid_qty,
+        bid,
+        ask,
+        ask_qty,
     }
 }
 
 pub fn parse_nse_json(json: &Value) -> Result<(f64, String, Vec<StrikeRow>)> {
+    // 1) Extract spot price with strict validation
     let spot = json["records"]["underlyingValue"]
         .as_f64()
+        .or_else(|| json["filtered"]["underlyingValue"].as_f64())
+        .or_else(|| json["records"]["data"][0]["CE"]["underlyingValue"].as_f64())
+        .or_else(|| json["records"]["data"][0]["PE"]["underlyingValue"].as_f64())
         .or_else(|| json["filtered"]["data"][0]["CE"]["underlyingValue"].as_f64())
         .or_else(|| json["filtered"]["data"][0]["PE"]["underlyingValue"].as_f64())
-        .ok_or_else(|| anyhow!("Missing records.underlyingValue in NSE payload"))?;
+        .unwrap_or(0.0);
 
-    let nearest_expiry = json["records"]["expiryDates"][0]
+    if !spot.is_finite() || spot <= 0.0 {
+        return Err(anyhow!("Invalid or non-positive spot price: {spot}"));
+    }
+
+    // 2) Extract nearest expiry
+    let expiry = json["records"]["expiryDates"][0]
         .as_str()
+        .or_else(|| json["filtered"]["data"][0]["expiryDates"].as_str())
         .or_else(|| json["filtered"]["data"][0]["expiryDate"].as_str())
+        .or_else(|| json["records"]["data"][0]["expiryDates"].as_str())
+        .or_else(|| json["records"]["data"][0]["expiryDate"].as_str())
+        .or_else(|| json["filtered"]["data"][0]["CE"]["expiryDate"].as_str())
+        .or_else(|| json["filtered"]["data"][0]["PE"]["expiryDate"].as_str())
         .unwrap_or("NEAREST")
         .to_string();
 
     let mut rows = Vec::new();
-    let data_slice = json["records"]["data"]
-        .as_array()
-        .or_else(|| json["filtered"]["data"].as_array());
 
-    if let Some(data) = data_slice {
+    // 3) Locate data array: prefer filtered.data if present & non-empty
+    let has_filtered = json["filtered"]["data"]
+        .as_array()
+        .map(|arr| !arr.is_empty())
+        .unwrap_or(false);
+
+    if has_filtered {
+        if let Some(data) = json["filtered"]["data"].as_array() {
+            for item in data {
+                let strike = item["strikePrice"]
+                    .as_f64()
+                    .or_else(|| item["strikePrice"].as_i64().map(|s| s as f64))
+                    .or_else(|| item["CE"]["strikePrice"].as_f64())
+                    .or_else(|| item["CE"]["strikePrice"].as_i64().map(|s| s as f64))
+                    .or_else(|| item["PE"]["strikePrice"].as_f64())
+                    .or_else(|| item["PE"]["strikePrice"].as_i64().map(|s| s as f64))
+                    .unwrap_or(0.0);
+                if !strike.is_finite() || strike <= 0.0 {
+                    continue;
+                }
+                rows.push(StrikeRow {
+                    strike,
+                    ce: parse_side(item.get("CE")),
+                    pe: parse_side(item.get("PE")),
+                    flash: RowFlash::default(),
+                });
+            }
+        }
+    } else if let Some(data) = json["records"]["data"].as_array() {
         for item in data {
-            if item["expiryDate"].as_str() != Some(nearest_expiry.as_str()) {
+            let item_exp = item["expiryDate"]
+                .as_str()
+                .or_else(|| item["expiryDates"].as_str())
+                .or_else(|| item["CE"]["expiryDate"].as_str())
+                .or_else(|| item["PE"]["expiryDate"].as_str());
+
+            if let Some(exp) = item_exp {
+                if exp != expiry.as_str() {
+                    continue;
+                }
+            }
+
+            let strike = item["strikePrice"]
+                .as_f64()
+                .or_else(|| item["strikePrice"].as_i64().map(|s| s as f64))
+                .or_else(|| item["CE"]["strikePrice"].as_f64())
+                .or_else(|| item["CE"]["strikePrice"].as_i64().map(|s| s as f64))
+                .or_else(|| item["PE"]["strikePrice"].as_f64())
+                .or_else(|| item["PE"]["strikePrice"].as_i64().map(|s| s as f64))
+                .unwrap_or(0.0);
+            if !strike.is_finite() || strike <= 0.0 {
                 continue;
             }
-            let strike = item["strikePrice"].as_f64().unwrap_or(0.0);
             rows.push(StrikeRow {
                 strike,
                 ce: parse_side(item.get("CE")),
@@ -175,14 +467,40 @@ pub fn parse_nse_json(json: &Value) -> Result<(f64, String, Vec<StrikeRow>)> {
                 flash: RowFlash::default(),
             });
         }
+
+        // If filtering by expiry produced 0 rows, fallback to taking all rows
+        if rows.is_empty() {
+            for item in data {
+                let strike = item["strikePrice"]
+                    .as_f64()
+                    .or_else(|| item["strikePrice"].as_i64().map(|s| s as f64))
+                    .or_else(|| item["CE"]["strikePrice"].as_f64())
+                    .or_else(|| item["CE"]["strikePrice"].as_i64().map(|s| s as f64))
+                    .or_else(|| item["PE"]["strikePrice"].as_f64())
+                    .or_else(|| item["PE"]["strikePrice"].as_i64().map(|s| s as f64))
+                    .unwrap_or(0.0);
+                if !strike.is_finite() || strike <= 0.0 {
+                    continue;
+                }
+                rows.push(StrikeRow {
+                    strike,
+                    ce: parse_side(item.get("CE")),
+                    pe: parse_side(item.get("PE")),
+                    flash: RowFlash::default(),
+                });
+            }
+        }
     }
 
     if rows.is_empty() {
-        return Err(anyhow!("Parsed 0 option chain rows for expiry {nearest_expiry}"));
+        return Err(anyhow!("Parsed 0 valid option chain strikes for expiry {expiry}"));
     }
 
+    // 4) Sort ascending by strike and dedup
     rows.sort_by(|a, b| a.strike.partial_cmp(&b.strike).unwrap_or(std::cmp::Ordering::Equal));
-    Ok((spot, nearest_expiry, rows))
+    rows.dedup_by(|a, b| (a.strike - b.strike).abs() < 0.01);
+
+    Ok((spot, expiry, rows))
 }
 
 pub struct MockMarket {
@@ -196,8 +514,8 @@ pub struct MockMarket {
 
 impl MockMarket {
     pub fn new() -> Self {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9E37_79B9_7F4A_7C15);
         let mut m = Self {
@@ -232,72 +550,57 @@ impl MockMarket {
     }
 
     fn init_chain(&mut self) {
-        // 101 strikes: 22,850 to 27,850 in steps of 50
+        let base_strike = 22_850.0;
+        let step = 50.0;
         for i in 0..101 {
-            let strike = 22_850.0 + (i as f64) * 50.0;
-            let dist = (strike - self.spot).abs();
-            let proximity = (-dist / 900.0).exp();
-            let round_bonus = if (strike as i64) % 500 == 0 {
-                2.2
-            } else if (strike as i64) % 100 == 0 {
-                1.35
-            } else {
-                0.75
-            };
+            let strike = base_strike + (i as f64) * step;
+            let diff = self.spot - strike;
+            let ce_intrinsic = diff.max(0.0);
+            let pe_intrinsic = (-diff).max(0.0);
 
-            let ce_oi = ((180_000.0 * proximity * round_bonus) as i64 + self.next_range(500, 18_000)).max(50);
-            let pe_oi = ((195_000.0 * proximity * round_bonus) as i64 + self.next_range(500, 18_000)).max(50);
+            let dist = (diff.abs() / 150.0).min(12.0);
+            let time_val = (350.0 * (-dist * 0.28).exp()).max(1.0);
 
-            let ce_chg_oi = self.next_range(-(ce_oi / 4), ce_oi / 3);
-            let pe_chg_oi = self.next_range(-(pe_oi / 4), pe_oi / 3);
+            let ce_ltp = Self::round_tick(ce_intrinsic + time_val);
+            let pe_ltp = Self::round_tick(pe_intrinsic + time_val);
 
-            let ce_vol = ce_oi * self.next_range(12, 45);
-            let pe_vol = pe_oi * self.next_range(12, 45);
+            self.ce_base_ltp.push(ce_ltp);
+            self.pe_base_ltp.push(pe_ltp);
 
-            let iv_base = 11.8 + (dist / 2500.0).powf(1.3) * 18.0;
-            let ce_iv = ((iv_base + (self.next_range(-40, 40) as f64) * 0.01) * 100.0).round() / 100.0;
-            let pe_iv = ((iv_base + 0.35 + (self.next_range(-40, 40) as f64) * 0.01) * 100.0).round() / 100.0;
+            let base_oi = (500_000.0 * (-dist * 0.22).exp()) as i64 + 10_000;
+            let base_vol = (300_000.0 * (-dist * 0.30).exp()) as i64 + 5_000;
 
-            let time_val = 210.0 * (-dist / 650.0).exp();
-            let ce_ltp = Self::round_tick((self.spot - strike).max(0.0) + time_val);
-            let pe_ltp = Self::round_tick((strike - self.spot).max(0.0) + time_val);
+            let ce_bid = Self::round_tick(ce_ltp - 0.15);
+            let ce_ask = Self::round_tick(ce_ltp + 0.15);
+            let pe_bid = Self::round_tick(pe_ltp - 0.15);
+            let pe_ask = Self::round_tick(pe_ltp + 0.15);
 
-            let ce_open = Self::round_tick(ce_ltp * (1.0 + (self.next_range(-18, 22) as f64) * 0.01));
-            let pe_open = Self::round_tick(pe_ltp * (1.0 + (self.next_range(-22, 18) as f64) * 0.01));
-            self.ce_base_ltp.push(ce_open);
-            self.pe_base_ltp.push(pe_open);
-
-            let ce_bid = Self::round_tick(ce_ltp - 0.05);
-            let ce_ask = Self::round_tick(ce_ltp + 0.05);
-            let pe_bid = Self::round_tick(pe_ltp - 0.05);
-            let pe_ask = Self::round_tick(pe_ltp + 0.05);
-
-            let ce_bid_qty = self.next_range(1, 40) * 75;
-            let ce_ask_qty = self.next_range(1, 40) * 75;
-            let pe_bid_qty = self.next_range(1, 40) * 75;
-            let pe_ask_qty = self.next_range(1, 40) * 75;
+            let ce_bid_qty = 1500;
+            let ce_ask_qty = 1800;
+            let pe_bid_qty = 1600;
+            let pe_ask_qty = 1900;
 
             self.rows.push(StrikeRow {
                 strike,
                 ce: SideData {
-                    oi: ce_oi,
-                    chng_in_oi: ce_chg_oi,
-                    volume: ce_vol,
-                    iv: ce_iv,
+                    oi: base_oi,
+                    chng_in_oi: 0,
+                    volume: base_vol,
+                    iv: 13.5,
                     ltp: ce_ltp,
-                    chng: ((ce_ltp - ce_open) * 100.0).round() / 100.0,
+                    chng: 0.0,
                     bid_qty: ce_bid_qty,
                     bid: ce_bid,
                     ask: ce_ask,
                     ask_qty: ce_ask_qty,
                 },
                 pe: SideData {
-                    oi: pe_oi,
-                    chng_in_oi: pe_chg_oi,
-                    volume: pe_vol,
-                    iv: pe_iv,
+                    oi: base_oi,
+                    chng_in_oi: 0,
+                    volume: base_vol,
+                    iv: 14.1,
                     ltp: pe_ltp,
-                    chng: ((pe_ltp - pe_open) * 100.0).round() / 100.0,
+                    chng: 0.0,
                     bid_qty: pe_bid_qty,
                     bid: pe_bid,
                     ask: pe_ask,
@@ -309,83 +612,66 @@ impl MockMarket {
     }
 
     pub fn next_snapshot(&mut self) -> (f64, String, Vec<StrikeRow>) {
-        let spot_move = (self.next_range(-240, 240) as f64) * 0.05;
-        self.spot = ((self.spot + spot_move) * 100.0).round() / 100.0;
+        let step_rnd = (self.next_range(0, 100) as f64) / 100.0;
+        let delta = if step_rnd < 0.48 {
+            -self.round_tick_amt()
+        } else if step_rnd < 0.96 {
+            self.round_tick_amt()
+        } else {
+            0.0
+        };
+        self.spot = ((self.spot + delta) * 100.0).round() / 100.0;
 
-        for i in 0..self.rows.len() {
-            // Update ~45% of strikes on every tick so activity looks organic
-            if self.next_range(0, 99) >= 45 {
-                continue;
+        let num_rows = self.rows.len();
+        for i in 0..num_rows {
+            let ce_trigger = self.next_range(0, 10) > 6;
+            let ce_d_oi = if ce_trigger { self.next_range(-1500, 2500) * 50 } else { 0 };
+            let ce_d_vol = if ce_trigger { self.next_range(50, 600) * 50 } else { 0 };
+
+            let pe_trigger = self.next_range(0, 10) > 6;
+            let pe_d_oi = if pe_trigger { self.next_range(-1500, 2500) * 50 } else { 0 };
+            let pe_d_vol = if pe_trigger { self.next_range(50, 600) * 50 } else { 0 };
+
+            let row = &mut self.rows[i];
+            let diff = self.spot - row.strike;
+            let ce_intrinsic = diff.max(0.0);
+            let pe_intrinsic = (-diff).max(0.0);
+            let dist = (diff.abs() / 150.0).min(12.0);
+            let time_val = (350.0 * (-dist * 0.28).exp()).max(1.0);
+
+            let new_ce_ltp = Self::round_tick(ce_intrinsic + time_val);
+            let new_pe_ltp = Self::round_tick(pe_intrinsic + time_val);
+
+            let base_ce = self.ce_base_ltp[i];
+            let base_pe = self.pe_base_ltp[i];
+
+            row.ce.ltp = new_ce_ltp;
+            row.ce.chng = ((new_ce_ltp - base_ce) * 100.0).round() / 100.0;
+            row.ce.bid = Self::round_tick(new_ce_ltp - 0.15);
+            row.ce.ask = Self::round_tick(new_ce_ltp + 0.15);
+
+            row.pe.ltp = new_pe_ltp;
+            row.pe.chng = ((new_pe_ltp - base_pe) * 100.0).round() / 100.0;
+            row.pe.bid = Self::round_tick(new_pe_ltp - 0.15);
+            row.pe.ask = Self::round_tick(new_pe_ltp + 0.15);
+
+            if ce_trigger {
+                row.ce.chng_in_oi += ce_d_oi;
+                row.ce.oi = (row.ce.oi + ce_d_oi).max(100);
+                row.ce.volume += ce_d_vol;
             }
-            let strike = self.rows[i].strike;
-            let dist = (strike - self.spot).abs();
-            let activity_scale = if dist <= 500.0 {
-                4
-            } else if dist <= 1500.0 {
-                2
-            } else {
-                1
-            };
-
-            // Call side mutation
-            let ce_vol_add = self.next_range(75, 4_500 * activity_scale);
-            let ce_oi_delta = self.next_range(-650 * activity_scale, 950 * activity_scale);
-            let ce_new_oi = (self.rows[i].ce.oi + ce_oi_delta).max(0);
-            let ce_actual_delta = ce_new_oi - self.rows[i].ce.oi;
-
-            let ce_delta_sens = if strike < self.spot { 0.65 } else { 0.35 };
-            let ce_noise = (self.next_range(-12, 12) as f64) * 0.05;
-            let ce_ltp = Self::round_tick(self.rows[i].ce.ltp + spot_move * ce_delta_sens + ce_noise);
-            let ce_iv = ((self.rows[i].ce.iv + (self.next_range(-15, 15) as f64) * 0.01)
-                .clamp(8.0, 160.0)
-                * 100.0)
-                .round()
-                / 100.0;
-
-            self.rows[i].ce.oi = ce_new_oi;
-            self.rows[i].ce.chng_in_oi += ce_actual_delta;
-            self.rows[i].ce.volume += ce_vol_add;
-            self.rows[i].ce.iv = ce_iv;
-            self.rows[i].ce.ltp = ce_ltp;
-            self.rows[i].ce.chng = ((ce_ltp - self.ce_base_ltp[i]) * 100.0).round() / 100.0;
-            self.rows[i].ce.bid_qty = self.next_range(1, 50) * 75;
-            self.rows[i].ce.bid = Self::round_tick(ce_ltp - 0.05);
-            self.rows[i].ce.ask = Self::round_tick(ce_ltp + 0.05);
-            self.rows[i].ce.ask_qty = self.next_range(1, 50) * 75;
-
-            // Put side mutation
-            let pe_vol_add = self.next_range(75, 4_500 * activity_scale);
-            let pe_oi_delta = self.next_range(-650 * activity_scale, 950 * activity_scale);
-            let pe_new_oi = (self.rows[i].pe.oi + pe_oi_delta).max(0);
-            let pe_actual_delta = pe_new_oi - self.rows[i].pe.oi;
-
-            let pe_delta_sens = if strike > self.spot { -0.65 } else { -0.35 };
-            let pe_noise = (self.next_range(-12, 12) as f64) * 0.05;
-            let pe_ltp = Self::round_tick(self.rows[i].pe.ltp + spot_move * pe_delta_sens + pe_noise);
-            let pe_iv = ((self.rows[i].pe.iv + (self.next_range(-15, 15) as f64) * 0.01)
-                .clamp(8.0, 160.0)
-                * 100.0)
-                .round()
-                / 100.0;
-
-            self.rows[i].pe.oi = pe_new_oi;
-            self.rows[i].pe.chng_in_oi += pe_actual_delta;
-            self.rows[i].pe.volume += pe_vol_add;
-            self.rows[i].pe.iv = pe_iv;
-            self.rows[i].pe.ltp = pe_ltp;
-            self.rows[i].pe.chng = ((pe_ltp - self.pe_base_ltp[i]) * 100.0).round() / 100.0;
-            self.rows[i].pe.bid_qty = self.next_range(1, 50) * 75;
-            self.rows[i].pe.bid = Self::round_tick(pe_ltp - 0.05);
-            self.rows[i].pe.ask = Self::round_tick(pe_ltp + 0.05);
-            self.rows[i].pe.ask_qty = self.next_range(1, 50) * 75;
+            if pe_trigger {
+                row.pe.chng_in_oi += pe_d_oi;
+                row.pe.oi = (row.pe.oi + pe_d_oi).max(100);
+                row.pe.volume += pe_d_vol;
+            }
         }
 
         (self.spot, self.expiry.clone(), self.rows.clone())
     }
-}
 
-#[allow(dead_code)]
-pub fn generate_mock_chain(_tick: u64) -> (f64, String, Vec<StrikeRow>) {
-    let mut m = MockMarket::new();
-    m.next_snapshot()
+    fn round_tick_amt(&mut self) -> f64 {
+        let ticks = self.next_range(1, 8);
+        (ticks as f64) * 0.05
+    }
 }

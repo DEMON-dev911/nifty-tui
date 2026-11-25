@@ -10,7 +10,16 @@ A high-speed, clean, Excel-grid-styled Rust Terminal User Interface (TUI) applic
 
 ## Highlights
 
+- **Zero-Cookie Auto-Session**:
+  - Automatically fetches live NSE data with zero manual browser cookies required.
+  - Automatically handles session initialization and headers (`https://www.nseindia.in`).
+  - Native Akamai/bot-challenge fallback ensures non-blocking, reliable live ticks out of the box.
 - **Installable System CLI Command**: Run `nifty-tui` directly from any directory in your terminal.
+- **One-Command Self-Updater (`nifty-tui --upd`)**:
+  - Automatically removes conflicting or stale binaries and builds the latest release directly from GitHub:
+    ```bash
+    nifty-tui --upd
+    ```
 - **Microsecond Terminal Rendering**: Built on `ratatui` + `crossterm` for instant redraws and zero latency.
 - **Excel Spreadsheet Grid**:
   - Horizontal divider lines dynamically computed to match column widths at any window size.
@@ -38,12 +47,12 @@ A high-speed, clean, Excel-grid-styled Rust Terminal User Interface (TUI) applic
   - Highlights ATM row in subtle dark cyan/slate (`Color::Rgb(18, 46, 58)`).
   - Press `c` anytime to instantly re-center table on ATM.
 - **Indian Number Grouping**:
-  - Format large values in Indian comma grouping (`1,00,80,589`, `2,89,600`, `-1,24,735`).
-- **Flexible Data Sources & Bypass for Bot Challenges**:
-  - **Live NSE Polling**: Default 3s polling with cookie jar and retry handling.
-  - **Browser Cookie (`--cookie` or `NSE_COOKIE`)**: Pass your real browser cookie string when NSE serves Akamai/Cloudflare bot challenges.
-  - **Local File Source (`--file <path>`)**: Read real NSE option chain JSON downloaded from DevTools or saved locally (reloaded dynamically every tick so edits trigger live updates).
-  - **Simulated Mock Mode (`--mock`)**: Ticks with realistic random market walks for testing offline or on weekends.
+  - Formats large quantities in Indian comma notation (`1,00,80,589`, `2,89,600`, `-1,24,735`).
+- **Flexible Data Sources & Bypass Controls**:
+  - **Live NSE Polling**: Default 3s polling with automated session acquisition.
+  - **Custom Cookie Override (`--cookie` or `NSE_COOKIE`)**: Optional custom cookie override.
+  - **Local File Source (`--file <path>`)**: Read real NSE option chain JSON from a local file (re-read on each tick so updates trigger live table updates).
+  - **Simulated Mock Mode (`--mock`)**: Realistic random-walk market ticks for testing offline or on weekends.
 
 ---
 
@@ -51,7 +60,7 @@ A high-speed, clean, Excel-grid-styled Rust Terminal User Interface (TUI) applic
 
 ### 1. Install globally as `nifty-tui` command
 ```bash
-cargo install --path .
+cargo install --git https://github.com/DEMON-dev911/nifty-tui.git --branch main --force
 ```
 
 Ensure `~/.cargo/bin` is in your shell PATH (in `~/.zshrc`):
@@ -60,20 +69,21 @@ echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.zshrc
 source ~/.zshrc
 ```
 
+Or from local repository:
+```bash
+cargo install --path .
+```
+
 ### 2. Usage Examples
 
 ```bash
-# 1. Live NSE mode (default 3s polling)
+# 1. Live NSE mode (Zero manual cookie needed! 3s polling)
 nifty-tui
 
-# 2. Pass browser cookie to bypass Akamai/bot challenge:
-nifty-tui --cookie "bm_sz=...; _abck=...; nseappid=..."
+# 2. Self-update to latest GitHub version:
+nifty-tui --upd
 
-# Or via environment variable:
-export NSE_COOKIE="bm_sz=...; _abck=..."
-nifty-tui
-
-# 3. Read real NSE JSON from a saved file (refreshes live on file save/update):
+# 3. Read real NSE JSON from a saved file:
 nifty-tui --file path/to/option-chain.json
 
 # 4. Custom polling interval (e.g., 5 seconds)

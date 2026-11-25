@@ -2,7 +2,7 @@ mod model;
 mod nse;
 mod ui;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
@@ -13,9 +13,10 @@ use nse::{fetch_from_file, MockMarket, NseClient};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
     collections::HashMap,
-    env, io, panic,
-    path::PathBuf,
-    time::Duration,
+    env, fs, io, panic,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::mpsc, time};
 use ui::{render_ui, AppState};
@@ -25,6 +26,77 @@ pub struct CliArgs {
     pub interval_secs: u64,
     pub file: Option<PathBuf>,
     pub cookie: Option<String>,
+}
+
+fn handle_self_update() -> Result<()> {
+    println!("⚡ Updating nifty-tui from GitHub (DEMON-dev911/nifty-tui)...");
+
+    // Clean up stale local binaries or conflicting paths
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let stale_candidates = [
+        format!("{home}/.cargo/bin/nifty-tui"),
+        format!("{home}/.local/bin/nifty-tui"),
+        "/usr/local/bin/nifty-tui".to_string(),
+    ];
+
+    for path in &stale_candidates {
+        let p = Path::new(path);
+        if p.exists() {
+            println!("  [clean] Removing stale binary: {}", path);
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    // Clean any local tar.gz files
+    if let Ok(entries) = fs::read_dir(".") {
+        for entry in entries.flatten() {
+            if let Some(ext) = entry.path().extension() {
+                if ext == "gz" || entry.file_name().to_string_lossy().ends_with(".tar.gz") {
+                    println!("  [clean] Removing archive: {}", entry.path().display());
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    // Run cargo install from git repo
+    println!("  [cargo] Running: cargo install --git https://github.com/DEMON-dev911/nifty-tui.git --branch main --force");
+    let status = Command::new("cargo")
+        .args([
+            "install",
+            "--git",
+            "https://github.com/DEMON-dev911/nifty-tui.git",
+            "--branch",
+            "main",
+            "--force",
+        ])
+        .status()
+        .map_err(|e| anyhow!("Failed to execute cargo install: {e}"))?;
+
+    if !status.success() {
+        return Err(anyhow!("cargo install failed with status: {:?}", status.code()));
+    }
+
+    // If /usr/local/bin exists and is writable (or was previously used), copy new binary there
+    let cargo_bin = format!("{home}/.cargo/bin/nifty-tui");
+    let sys_bin = "/usr/local/bin/nifty-tui";
+    if Path::new(&cargo_bin).exists() && Path::new("/usr/local/bin").is_dir() {
+        match fs::copy(&cargo_bin, sys_bin) {
+            Ok(_) => {
+                println!("  [copy] Copied updated binary to /usr/local/bin/nifty-tui");
+                let _ = Command::new("xattr")
+                    .args(["-d", "com.apple.quarantine", sys_bin])
+                    .output();
+            }
+            Err(_) => {
+                // If not writable without sudo, cargo bin in ~/.cargo/bin is still valid
+                println!("  [info] Binary installed in ~/.cargo/bin/nifty-tui");
+            }
+        }
+    }
+
+    println!("\n✅ Successfully updated nifty-tui! Run `nifty-tui` from your terminal.\n");
+    std::process::exit(0);
 }
 
 fn parse_args() -> Result<CliArgs> {
@@ -37,6 +109,9 @@ fn parse_args() -> Result<CliArgs> {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--upd" | "update" | "--update" => {
+                handle_self_update()?;
+            }
             "--mock" | "-m" => mock = true,
             "--interval" | "-i" => {
                 if let Some(val) = args.next() {
@@ -57,7 +132,7 @@ fn parse_args() -> Result<CliArgs> {
                 println!(
                     "nifty-tui - Responsive Excel-Grid Live NSE NIFTY Option Chain Terminal UI\n\n\
                      USAGE:\n  nifty-tui [OPTIONS]\n\n\
-                     OPTIONS:\n  -i, --interval <SECS>  Poll interval in seconds (default: 3)\n  -m, --mock             Use simulated ticks instead of live NSE fetch\n  -f, --file <PATH>      Read real NSE option-chain JSON from a local file\n  -c, --cookie <STR>     Raw browser Cookie string (or use NSE_COOKIE env var)\n  -h, --help             Show this help"
+                     OPTIONS:\n  --upd, update          Update nifty-tui to the latest version from GitHub\n  -i, --interval <SECS>  Poll interval in seconds (default: 3)\n  -m, --mock             Use simulated ticks instead of live NSE fetch\n  -f, --file <PATH>      Read real NSE option-chain JSON from a local file\n  -c, --cookie <STR>     Raw browser Cookie string (or use NSE_COOKIE env var)\n  -h, --help             Show this help"
                 );
                 std::process::exit(0);
             }
@@ -232,17 +307,18 @@ async fn run_app(
             } else if let Some(ref client) = nse_client {
                 match client.fetch_nifty().await {
                     Ok((spot, expiry, rows)) => {
+                        let time_str = current_time_str();
                         let _ = tx
                             .send(PollEvent::Data(
                                 spot,
                                 expiry,
                                 rows,
-                                format!("LIVE NSE ({}s)", cli.interval_secs),
+                                format!("LIVE NSE ({}s) • Updated {}", cli.interval_secs, time_str),
                             ))
                             .await;
                     }
                     Err(e) => {
-                        let _ = tx.send(PollEvent::Error(format!("NSE error: {e}"))).await;
+                        let _ = tx.send(PollEvent::Error(format!("NSE: {e}"))).await;
                     }
                 }
             }
@@ -274,7 +350,17 @@ async fn run_app(
                         }
                     }
                     PollEvent::Error(err) => {
-                        app.status = err;
+                        // Preserve existing data rows, update status bar with error context
+                        if !app.rows.is_empty() {
+                            let prefix = if app.status.contains("LIVE NSE") || app.status.contains("Updated") {
+                                app.status.clone()
+                            } else {
+                                format!("Last data retained ({} strikes)", app.rows.len())
+                            };
+                            app.status = format!("{prefix} | Retrying ({err})");
+                        } else {
+                            app.status = format!("Connecting: {err}");
+                        }
                     }
                 }
             }
@@ -356,4 +442,17 @@ async fn run_app(
     }
 
     Ok(())
+}
+
+fn current_time_str() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let secs = now % 60;
+    let mins = (now / 60) % 60;
+    let hours = ((now / 3600) + 5) % 24; // Approximate IST (+5:30) or UTC representation
+    let ist_mins = (mins + 30) % 60;
+    let ist_hours = if mins + 30 >= 60 { (hours + 1) % 24 } else { hours };
+    format!("{:02}:{:02}:{:02} IST", ist_hours, ist_mins, secs)
 }

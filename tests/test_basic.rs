@@ -19,7 +19,6 @@ fn test_mock_market() {
     assert!(totals.pe_oi > 0);
     assert!(totals.pcr > 0.0);
 
-    // Second snapshot triggers mutations
     let (spot2, _, rows2) = market.next_snapshot();
     assert_eq!(rows2.len(), 101);
     assert!(spot2 > 0.0);
@@ -33,7 +32,7 @@ fn test_indian_formatting() {
 }
 
 #[test]
-fn test_fetch_from_file() {
+fn test_fetch_from_sample_file() {
     let path = Path::new("tests/sample_nifty.json");
     let (spot, expiry, rows) = fetch_from_file(path).expect("fetch_from_file failed");
     assert_eq!(spot, 24155.8);
@@ -47,6 +46,24 @@ fn test_fetch_from_file() {
     assert_eq!(totals.ce_oi, 125000 + 185000 + 260000);
     assert_eq!(totals.pe_oi, 210000 + 178000 + 145000);
     assert!(totals.pcr > 0.0);
+}
+
+#[test]
+fn test_fetch_from_real_nse_json() {
+    let path = Path::new("nse_nifty.json");
+    if path.exists() {
+        let (spot, expiry, rows) = fetch_from_file(path).expect("failed to parse real nse_nifty.json");
+        assert_eq!(spot, 25742.65);
+        assert!(!expiry.is_empty());
+        assert_eq!(rows.len(), 149);
+        assert_eq!(rows[0].strike, 20850.0);
+        assert_eq!(rows[rows.len() - 1].strike, 28250.0);
+
+        let totals = ChainTotals::compute(&rows);
+        assert!(totals.ce_oi > 0);
+        assert!(totals.pe_oi > 0);
+        assert!(totals.pcr > 0.0);
+    }
 }
 
 #[test]
