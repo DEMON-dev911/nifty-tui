@@ -1,4 +1,11 @@
 /target
 .DS_Store
+*.zip
 *.tar.gz
 nse_*.json
+web/node_modules
+web/dist
+node_modules/
+.next/
+backend/*.db*
+backend/.nse_cookies.txt

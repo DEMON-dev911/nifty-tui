@@ -1,4 +1,6 @@
-#[derive(Debug, Clone, Default, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SideData {
     pub oi: i64,
     pub chng_in_oi: i64,
@@ -12,13 +14,13 @@ pub struct SideData {
     pub ask_qty: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlashDir {
     Up,
     Down,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RowFlash {
     pub ce_oi: Option<(FlashDir, u8)>,
     pub ce_chng_oi: Option<(FlashDir, u8)>,
@@ -48,15 +50,25 @@ impl RowFlash {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrikeRow {
     pub strike: f64,
     pub ce: SideData,
     pub pe: SideData,
+    #[serde(default)]
     pub flash: RowFlash,
 }
 
 impl StrikeRow {
+    pub fn new(strike: f64, ce: SideData, pe: SideData) -> Self {
+        Self {
+            strike,
+            ce,
+            pe,
+            flash: RowFlash::default(),
+        }
+    }
+
     pub fn apply_update(&mut self, new_ce: SideData, new_pe: SideData, flash_ticks: u8) {
         let mark = |old: i64, new: i64| -> Option<(FlashDir, u8)> {
             if new > old {
@@ -92,34 +104,57 @@ impl StrikeRow {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChainTotals {
-    pub ce_oi: i64,
-    pub ce_chng_oi: i64,
-    pub ce_vol: i64,
-    pub pe_oi: i64,
-    pub pe_chng_oi: i64,
-    pub pe_vol: i64,
+    pub total_call_oi: i64,
+    pub total_call_chg_oi: i64,
+    pub total_call_volume: i64,
+    pub total_put_oi: i64,
+    pub total_put_chg_oi: i64,
+    pub total_put_volume: i64,
     pub pcr: f64,
-    pub net_oi: i64,      // pe_oi - ce_oi
+    pub net_oi: i64, // pe_oi - ce_oi
     pub max_pain: f64,
+
+    // Aliases for TUI backward compatibility
+    #[serde(skip_deserializing)]
+    pub ce_oi: i64,
+    #[serde(skip_deserializing)]
+    pub ce_chng_oi: i64,
+    #[serde(skip_deserializing)]
+    pub ce_vol: i64,
+    #[serde(skip_deserializing)]
+    pub pe_oi: i64,
+    #[serde(skip_deserializing)]
+    pub pe_chng_oi: i64,
+    #[serde(skip_deserializing)]
+    pub pe_vol: i64,
 }
 
 impl ChainTotals {
     pub fn compute(rows: &[StrikeRow]) -> Self {
         let mut t = Self::default();
         for r in rows {
-            t.ce_oi += r.ce.oi;
-            t.ce_chng_oi += r.ce.chng_in_oi;
-            t.ce_vol += r.ce.volume;
-            t.pe_oi += r.pe.oi;
-            t.pe_chng_oi += r.pe.chng_in_oi;
-            t.pe_vol += r.pe.volume;
+            t.total_call_oi += r.ce.oi;
+            t.total_call_chg_oi += r.ce.chng_in_oi;
+            t.total_call_volume += r.ce.volume;
+            t.total_put_oi += r.pe.oi;
+            t.total_put_chg_oi += r.pe.chng_in_oi;
+            t.total_put_volume += r.pe.volume;
         }
-        if t.ce_oi > 0 {
-            t.pcr = t.pe_oi as f64 / t.ce_oi as f64;
+
+        t.ce_oi = t.total_call_oi;
+        t.ce_chng_oi = t.total_call_chg_oi;
+        t.ce_vol = t.total_call_volume;
+        t.pe_oi = t.total_put_oi;
+        t.pe_chng_oi = t.total_put_chg_oi;
+        t.pe_vol = t.total_put_volume;
+
+        if t.total_call_oi > 0 {
+            t.pcr = t.total_put_oi as f64 / t.total_call_oi as f64;
         }
-        t.net_oi = t.pe_oi - t.ce_oi;
+        t.net_oi = t.total_put_oi - t.total_call_oi;
         t.max_pain = Self::compute_max_pain(rows);
         t
     }
@@ -149,6 +184,24 @@ impl ChainTotals {
         }
         best_strike
     }
+}
+
+/// Unified API Response payload for frontend consumption
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionChainResponse {
+    pub spot: f64,
+    pub spot_change: f64,
+    pub spot_change_pct: f64,
+    pub prev_close: f64,
+    pub expiry: String,
+    pub expiries: Vec<String>,
+    pub updated_at: String,
+    pub rows: Vec<StrikeRow>,
+    pub totals: ChainTotals,
+    pub status: String,
+    pub is_stale: bool,
+    pub mode: String,
 }
 
 pub fn format_indian(n: i64) -> String {

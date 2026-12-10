@@ -11,11 +11,23 @@ path = "src/lib.rs"
 name = "nifty-tui"
 path = "src/main.rs"
 
+[[bin]]
+name = "nifty-web"
+path = "src/bin/web.rs"
+
 [dependencies]
 ratatui = "0.29"
 crossterm = "0.28"
 tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 reqwest = { version = "0.12", features = ["json", "cookies", "gzip", "brotli"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+axum = { version = "0.8", features = ["macros"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "compression-gzip", "compression-br", "trace"] }
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
