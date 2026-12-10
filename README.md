@@ -112,3 +112,21 @@ nifty-tui --help
 | `c` | Re-center table on At-The-Money (ATM) strike |
 | `r` | Force immediate refresh fetch |
 | `q` / `Esc` / `Ctrl+C` | Clean exit, restoring terminal screen |
+
+---
+
+## Web app deployment (Vercel)
+
+The repository root contains the Next.js web app; deploy the repository root, not
+the separate Vite app in `web/`.
+
+1. Import this GitHub repository into Vercel.
+2. Set **Root Directory** to `.` and **Framework Preset** to **Next.js**.
+3. Keep the default install and build commands (`npm install` and `npm run build`).
+   The project requires Node.js 22.5 or newer.
+4. Deploy. The web app does not require build-time environment variables.
+
+The API writes its SQLite cache to `/tmp` in production. Vercel functions have
+ephemeral local storage, so this cache and the history it contains are not
+guaranteed to persist across function instances or deployments. Use a managed
+database if durable, shared history is required.
